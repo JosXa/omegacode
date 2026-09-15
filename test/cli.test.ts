@@ -295,6 +295,17 @@ describe("CLI end-to-end (--fake)", () => {
     assert.doesNotMatch(r.stdout, /pi\s+: 0\.79\.1 — OUTDATED/)
   })
 
+  test("doctor checks the V2 CLI contract as well as its version", { skip: process.platform === "win32" }, async () => {
+    const bin = join(home, "fake-opencode-v2")
+    writeFileSync(bin, '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "opencode v2.0.3"; else printf "FLAGS\\n  --format\\n  --model\\n  --session\\n  --thinking\\n  --standalone\\n  --auto\\n"; fi\n')
+    chmodSync(bin, 0o755)
+    const ready = await runCli(["doctor"], { OMEGACODE_HOME: home, OPENCODE_BIN: bin })
+    assert.match(ready.stdout, /opencode v2\.0\.3 \(V2, --auto\)/)
+    writeFileSync(bin, '#!/bin/sh\necho "opencode v2.0.3"\n')
+    const incompatible = await runCli(["doctor"], { OMEGACODE_HOME: home, OPENCODE_BIN: bin })
+    assert.match(incompatible.stdout, /NOT READY:.*missing required flags/)
+  })
+
   test("a meta.defaultProvider typo is rejected at run setup, even under --fake", async () => {
     const bad = join(home, "bad-default-provider.workflow.js")
     writeFileSync(

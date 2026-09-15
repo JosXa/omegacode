@@ -27,6 +27,7 @@ function writeFakeBin(path: string, version: string, eventJson: string): void {
       'const fs = require("node:fs");',
       "const args = process.argv.slice(2);",
       'if (args[0] === "--version") { console.log("' + version + '"); process.exit(0); }',
+      'if (args[0] === "run" && args[1] === "--help") { console.log("--format --model --session --thinking --variant --dangerously-skip-permissions --standalone --auto"); process.exit(0); }',
       'let stdin = "";',
       'process.stdin.setEncoding("utf8");',
       'process.stdin.on("data", (c) => (stdin += c));',
@@ -116,7 +117,7 @@ test("opencode: OPENCODE_BIN env drives a real spawn with the exact argv/stdin c
     assert.equal(outcome.result, "ok")
 
     const launch = JSON.parse(readFileSync(record, "utf8")) as Launch
-    assert.deepEqual(launch.argv, ["run", "--format", "json", "--thinking", "--model", "openrouter/foo/bar", "--dangerously-skip-permissions"])
+    assert.deepEqual(launch.argv, ["run", "--format", "json", "--thinking", "--model", "openrouter/foo/bar", "--auto"])
     // Instructions arrive as a delimited stdin preamble (opencode run has no system-prompt flag).
     assert.equal(launch.stdin, "<instructions>\nbe terse\n</instructions>\n\nhello from workflow")
     assert.equal(realpathSync(launch.cwd), realpathSync(dir))

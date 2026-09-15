@@ -21,9 +21,25 @@ omegacode install-skill
 `--claude` or `--agents` to install to just one.
 
 You'll need Node 20+ and at least one worker installed: `codex` (the default provider), `claude`,
-`opencode` (≥ 1.16.2), and/or `pi` (≥ 0.79.1, `npm i -g @earendil-works/pi-coding-agent`). Run
-`omegacode doctor` to check — it flags binaries below the minimum versions, which the workers
-refuse at runtime.
+`opencode` (V1 ≥ 1.16.2 or V2 ≥ 2.0.0), and/or `pi` (≥ 0.79.1, `npm i -g @earendil-works/pi-coding-agent`). Run
+`omegacode doctor` to check versions and the OpenCode CLI flags required by the worker.
+
+For a side-by-side OpenCode V2 installation, select the binary explicitly:
+
+```sh
+OPENCODE_BIN=opencode2 omegacode doctor
+OPENCODE_BIN=opencode2 omegacode run my.workflow.js \
+  --provider opencode --model anthropic/claude-sonnet-4-5 \
+  --effort high --sandbox danger-full-access
+```
+
+The provider remains `opencode`. The worker detects the selected CLI version: V1 uses
+`--variant`; V2 uses `--model provider/model#variant` and a private server per turn.
+An explicit `--effort` replaces a variant suffix already in the model. V2 effort requires
+an explicit model. Select the configuration root independently with `OPENCODE_CONFIG_DIR`
+if your V1 and V2 installations use different configurations.
+
+See [V2 testing and contribution](docs/opencode-v2.md) for the branch's long-term validation plan.
 
 > **Note on opencode/pi sandboxing:** neither CLI can enforce a confined sandbox, so omegacode
 > accepts them **only** with an explicit `sandbox: "danger-full-access"` (per call or via

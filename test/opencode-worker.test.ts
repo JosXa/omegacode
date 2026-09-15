@@ -67,19 +67,35 @@ const versionOk: Script = (p) => {
   p.end(0)
 }
 
-function harness(scripts: Script[]): { worker: OpencodeWorker; spawned: SpawnCall[] } {
+const v1Help = "--format --model --session --thinking --variant --dangerously-skip-permissions"
+const v2Help = "--format --model --session --thinking --standalone --auto"
+const versionV2: Script = (p) => { p.stdout.emit("data", "opencode v2.0.3\n"); p.end(0) }
+
+function harness(scripts: Script[], help = v1Help): { worker: OpencodeWorker; spawned: SpawnCall[]; helpCalls: SpawnCall[]; bootCalls: SpawnCall[] } {
   const spawned: SpawnCall[] = []
+  const helpCalls: SpawnCall[] = []
+  const bootCalls: SpawnCall[] = []
   const queue = [...scripts]
   const spawnProcess: SpawnProcess = (bin, args, opts) => {
     const proc = new FakeProc()
     const call: SpawnCall = { bin, args, cwd: opts.cwd, env: opts.env, proc }
+    if (args[0] === "run" && args[1] === "--help") {
+      helpCalls.push(call)
+      queueMicrotask(() => { proc.stdout.emit("data", help + "\n"); proc.end(0) })
+      return proc as any
+    }
+    if (args[0] === "api") {
+      bootCalls.push(call)
+      queueMicrotask(() => { proc.pushLine({ version: "2.0.3" }); proc.end(0) })
+      return proc as any
+    }
     spawned.push(call)
     const script = queue.shift()
     assert.ok(script, `unexpected spawn #${spawned.length}: ${bin} ${args.join(" ")}`)
     queueMicrotask(() => script(proc, call))
     return proc as any
   }
-  return { worker: new OpencodeWorker({ spawnProcess }), spawned }
+  return { worker: new OpencodeWorker({ spawnProcess }), spawned, helpCalls, bootCalls }
 }
 
 function ctx(signal?: AbortSignal): { signal: AbortSignal; onProgress: (e: WorkerProgress) => void; events: WorkerProgress[] } {
@@ -137,6 +153,7 @@ test("happy path: argv shape, stdin prompt, event mapping, usage normalization",
   ])
   assert.equal(h.spawned[1]!.cwd, "/tmp/project")
   assert.equal(h.spawned[1]!.env?.OPENCODE_DISABLE_AUTOUPDATE, "1")
+  assert.equal(h.spawned[1]!.env?.PWD, "/tmp/project")
   assert.deepEqual(h.spawned[1]!.proc.stdin.chunks, ["do the thing"])
   assert.equal(h.spawned[1]!.proc.stdin.ended, true)
 
@@ -306,6 +323,7 @@ test("version preflight runs once per worker instance", async () => {
   await h.worker.runAgent(spec(), ctx())
   const versionCalls = h.spawned.filter((s) => s.args[0] === "--version")
   assert.equal(versionCalls.length, 1)
+  assert.equal(h.helpCalls.length, 1)
 })
 
 test("schema: silent extraction turn reuses the working session; usage sums; structured parses", async () => {
@@ -414,4 +432,80 @@ test("multiple terminal text parts are separated, not run together", async () =>
   ])
   const result = await h.worker.runAgent(spec(), ctx())
   assert.equal(result.text, "First block.\n\nSecond block.")
+})
+
+test("V2 uses a private server, auto approvals, model variants and native tool IDs", async () => {
+  const h = harness([versionV2, (p) => {
+    p.pushLine({ type: "tool_use", sessionID: "ses_v2", part: { id: "call_v2", partID: "part_1", tool: "execute", state: { status: "completed", input: { code: "return 42" }, output: "42" } } })
+    p.pushLine({ type: "text", sessionID: "ses_v2", part: { text: "done" } })
+    p.end(0)
+  }], v2Help)
+  const c = ctx()
+  await h.worker.runAgent(spec({ model: "openrouter/foo/bar#low", effort: "high" }), c)
+  assert.deepEqual(h.spawned[1]!.args, ["run", "--standalone", "--format", "json", "--thinking", "--model", "openrouter/foo/bar#high", "--auto"])
+  assert.deepEqual(h.bootCalls.map((call) => call.args), [["api", "--standalone", "get", "/api/health"]])
+  const tools = c.events.filter((event) => event.kind === "tool" || event.kind === "tool-result")
+  assert.equal(tools.length, 2)
+  assert.ok(tools.every((event) => event.id === "call_v2"))
+})
+
+test("V2 preserves model variants without effort and leaves model selection to OpenCode when omitted", async () => {
+  const h = harness([versionV2, happyRun, happyRun], v2Help)
+  await h.worker.runAgent(spec({ model: "litellm/model#medium" }), ctx())
+  assert.ok(h.spawned[1]!.args.includes("litellm/model#medium"))
+  await h.worker.runAgent(spec(), ctx())
+  assert.ok(!h.spawned[2]!.args.includes("--model"))
+})
+
+test("V2 effort without a model is rejected before a paid run", async () => {
+  const h = harness([versionV2], v2Help)
+  await assert.rejects(h.worker.runAgent(spec({ effort: "high" }), ctx()), /requires an explicit model/)
+  assert.equal(h.spawned.length, 1)
+})
+
+test("V2 structured extraction reuses the session and selected variant", async () => {
+  const h = harness([versionV2, happyRun, (p) => {
+    p.pushLine({ type: "text", sessionID: "ses_1", part: { text: '{"answer":42}' } })
+    p.end(0)
+  }], v2Help)
+  const result = await h.worker.runAgent(spec({ model: "litellm/model", effort: "low", schema: { type: "object", properties: { answer: { type: "number" } } } }), ctx())
+  assert.deepEqual(result.structured, { answer: 42 })
+  assert.deepEqual(h.spawned[2]!.args.slice(-2), ["--session", "ses_1"])
+  for (const run of h.spawned.slice(1)) {
+    assert.ok(run.args.includes("litellm/model#low"))
+    assert.ok(run.args.includes("--standalone"))
+    assert.ok(!run.args.includes("--variant"))
+  }
+})
+
+test("V2 provider.auth is fatal even after text and a zero exit", async () => {
+  const h = harness([versionV2, (p) => {
+    p.pushLine({ type: "text", part: { text: "partial" } })
+    p.pushLine({ type: "error", error: { type: "provider.auth", message: "Missing credentials", status: 401 } })
+    p.end(0)
+  }], v2Help)
+  await assert.rejects(h.worker.runAgent(spec(), ctx()), (error: unknown) => error instanceof AgentError && error.code === "provider_auth" && error.message.includes("Missing credentials"))
+})
+
+test("modern V1 selects --auto when advertised", async () => {
+  const h = harness([versionOk, happyRun], v1Help.replace("--dangerously-skip-permissions", "--auto"))
+  await h.worker.runAgent(spec({ model: "provider/model", effort: "medium" }), ctx())
+  assert.ok(h.spawned[1]!.args.includes("--auto"))
+  assert.ok(h.spawned[1]!.args.includes("--variant"))
+})
+
+test("an incompatible CLI or unknown major fails preflight", async () => {
+  const h = harness([versionV2], "--format --model")
+  await assert.rejects(h.worker.runAgent(spec(), ctx()), /missing required flags/)
+  const unknown = harness([(p) => { p.stdout.emit("data", "opencode v3.0.0\n"); p.end(0) }])
+  await assert.rejects(unknown.worker.runAgent(spec(), ctx()), /unsupported OpenCode version/)
+  assert.equal(unknown.helpCalls.length, 0)
+})
+
+test("V2 startup failures on plain stdout retain diagnostics", async () => {
+  const h = harness([versionV2, (p) => {
+    p.stdout.emit("data", "ERROR: private server could not start\n")
+    p.end(1)
+  }], v2Help)
+  await assert.rejects(h.worker.runAgent(spec(), ctx()), /private server could not start/)
 })

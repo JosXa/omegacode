@@ -2,12 +2,12 @@
 // prompt on stdin, JSONL events parsed off stdout (subprocess mechanics live in subprocess-jsonl).
 //
 // Safety surface (full-access only): opencode has no OS-level sandbox and its app-level permission
-// rules leave bash unconfined, so the ONLY accepted sandbox is danger-full-access (passed through
-// as --dangerously-skip-permissions); read-only and workspace-write are rejected pre-spawn.
-// `effort` maps to opencode's provider-specific `--variant` flag. `instructions` IS supported (as a delimited prompt preamble —
+// rules leave shell commands unconfined, so the ONLY accepted sandbox is danger-full-access.
+// Auto-approval uses the installed CLI's flag and still respects explicit deny rules.
+// `effort` maps to --variant on V1 and provider/model#variant on V2. `instructions` IS supported (as a delimited prompt preamble —
 // `run` has no system-prompt flag): the runtime's corrective schema retry travels through it.
 //
-// Verified against opencode 1.16.2 (anomalyco/opencode @ e9e2612); older binaries are refused.
+// V2 turns use private servers so cancellation closes the run's server as well as its CLI.
 
 import { addUsage, emptyUsage, type AgentResult, type AgentSpec, type AgentUsage } from "../dsl/types.js"
 import type { Worker, WorkerContext, WorkerProgress } from "./index.js"
@@ -17,15 +17,15 @@ import {
   captureStdout,
   exitError,
   runJsonlSubprocess,
-  versionAtLeast,
   DEFAULT_STALL_TIMEOUT_MS,
   type SpawnProcess,
 } from "./subprocess-jsonl.js"
+import { opencodeMajor, opencodeModel, resolveOpencodeCli, type OpencodeCli } from "./opencode-cli.js"
 
 const PROVIDER = "opencode" as const
 
 /** The minimum CLI version whose flags and JSON event shapes this worker is verified against. */
-export const OPENCODE_MIN_VERSION = "1.16.2"
+export { OPENCODE_MIN_VERSION } from "./opencode-cli.js"
 
 export interface OpencodeWorkerOpts {
   bin?: string
@@ -47,7 +47,7 @@ export class OpencodeWorker implements Worker {
   private readonly spawnProcess?: SpawnProcess
   private readonly stallTimeoutMs: number
   /** Once-per-worker version preflight (the factory caches one worker per provider). */
-  private versionCheck: Promise<void> | null = null
+  private versionCheck: Promise<OpencodeCli> | null = null
 
   constructor(opts: OpencodeWorkerOpts = {}) {
     this.bin = opts.bin ?? "opencode"
@@ -86,20 +86,22 @@ export class OpencodeWorker implements Worker {
         message: `opencode runs as a one-shot subprocess and cannot surface approval requests to omegacode — use approval: "never" with provider "opencode"`,
       })
     }
-    await this.ensureVersion()
+    const cli = await this.ensureVersion()
+    const model = opencodeModel(spec.model, spec.effort, cli)
 
     const args = [
       "run",
+      ...(cli.major === 2 ? ["--standalone"] : []),
       "--format",
       "json",
       // The boolean thinking gate defaults to false in noninteractive mode; without it the JSON
       // stream carries no `reasoning` events at all.
       "--thinking",
-      ...(spec.effort ? ["--variant", spec.effort] : []),
-      ...(spec.model ? ["--model", spec.model] : []),
+      ...(cli.major === 1 && spec.effort ? ["--variant", spec.effort] : []),
+      ...(model ? ["--model", model] : []),
       // danger-full-access is the only sandbox that reaches this point: permission asks would
       // otherwise be auto-REJECTED by noninteractive opencode (fail-closed, but useless).
-      "--dangerously-skip-permissions",
+      cli.approvalFlag,
     ]
 
     const working = await this.runTurn(spec, args, withInstructions(spec, spec.prompt), ctx, true)
@@ -137,7 +139,7 @@ export class OpencodeWorker implements Worker {
 
   // -------------------------------------------------------------------------
 
-  private ensureVersion(): Promise<void> {
+  private ensureVersion(): Promise<OpencodeCli> {
     if (!this.versionCheck) {
       this.versionCheck = this.checkVersion().catch((err: unknown) => {
         // Do not cache failures — a transient --version hiccup must not poison the worker.
@@ -148,7 +150,7 @@ export class OpencodeWorker implements Worker {
     return this.versionCheck
   }
 
-  private async checkVersion(): Promise<void> {
+  private async checkVersion(): Promise<OpencodeCli> {
     const out = await captureStdout({
       provider: PROVIDER,
       bin: this.bin,
@@ -156,19 +158,27 @@ export class OpencodeWorker implements Worker {
       env: this.env(),
       spawnProcess: this.spawnProcess,
     })
-    if (!versionAtLeast(out, OPENCODE_MIN_VERSION)) {
-      throw new AgentError({
-        provider: PROVIDER,
-        code: "provider_outdated",
-        message: `opencode ${out || "(unknown version)"} is below the minimum supported ${OPENCODE_MIN_VERSION} — upgrade the opencode CLI`,
-        retryable: false,
+    const major = opencodeMajor(out)
+    const help = await captureStdout({
+      provider: PROVIDER, bin: this.bin, args: ["run", "--help"],
+      env: this.env(), spawnProcess: this.spawnProcess,
+    })
+    const cli = resolveOpencodeCli(major, help)
+    if (cli.major === 2) {
+      // V2 private servers can race while bootstrapping a fresh shared database.
+      // Complete one no-model startup before releasing concurrent calls on this worker.
+      await captureStdout({
+        provider: PROVIDER, bin: this.bin,
+        args: ["api", "--standalone", "get", "/api/health"],
+        env: this.env(), spawnProcess: this.spawnProcess, timeoutMs: 30_000,
       })
     }
+    return cli
   }
 
-  private env(): NodeJS.ProcessEnv {
+  private env(cwd?: string): NodeJS.ProcessEnv {
     // Never let a run trigger a self-update mid-flight.
-    return { ...process.env, OPENCODE_DISABLE_AUTOUPDATE: "1" }
+    return { ...process.env, OPENCODE_DISABLE_AUTOUPDATE: "1", ...(cwd ? { PWD: cwd } : {}) }
   }
 
   /** Run one `opencode run` subprocess to completion and map its JSONL events. */
@@ -183,6 +193,7 @@ export class OpencodeWorker implements Worker {
     let usage = emptyUsage()
     let sessionID: string | undefined
     let streamError: AgentError | undefined
+    let diagnostics = ""
     const forward = (e: WorkerProgress): void => {
       if (forwardProgress) ctx.onProgress(e)
     }
@@ -192,11 +203,13 @@ export class OpencodeWorker implements Worker {
       bin: this.bin,
       args,
       cwd: spec.cwd,
-      env: this.env(),
+      env: this.env(spec.cwd),
       stdin: prompt,
       signal: ctx.signal,
       stallTimeoutMs: this.stallTimeoutMs,
       spawnProcess: this.spawnProcess,
+      // V2 can print startup failures to stdout before its JSON event stream starts.
+      onTextLine: (line) => { diagnostics = `${diagnostics}\n${line}`.slice(-16 * 1024) },
       onValue: (value) => {
         if (!isObject(value)) return
         if (sessionID === undefined && typeof value.sessionID === "string") sessionID = value.sessionID
@@ -225,7 +238,7 @@ export class OpencodeWorker implements Worker {
             const state = isObject(p.state) ? p.state : undefined
             const status = strOf(state?.status)
             if (status !== "completed" && status !== "error") return
-            const id = strOf(p.callID)
+            const id = strOf(p.callID) ?? strOf(p.id)
             const name = strOf(p.tool) ?? "tool"
             forward({ kind: "tool", id, name, input: state?.input })
             forward({
@@ -271,15 +284,16 @@ export class OpencodeWorker implements Worker {
       // Concurrent one-shot runs can race on opencode's local database ("database is locked",
       // observed live with two parallel agents) — transient contention, so let withRetry back off
       // instead of failing the agent on the first collision.
-      if (/database is locked/i.test(exit.stderrTail)) {
+      const failure = { ...exit, stderrTail: [exit.stderrTail, diagnostics.trim()].filter(Boolean).join("\n") }
+      if (/database is locked/i.test(failure.stderrTail)) {
         throw new AgentError({
           provider: PROVIDER,
           code: "provider_busy",
-          message: `opencode exited with transient database contention — retrying\n--- stderr (tail) ---\n${exit.stderrTail}`,
+          message: `opencode exited with transient database contention — retrying\n--- diagnostics (tail) ---\n${failure.stderrTail}`,
           retryable: true,
         })
       }
-      throw exitError(PROVIDER, this.bin, exit)
+      throw exitError(PROVIDER, this.bin, failure)
     }
     if (text.length === 0) {
       throw new AgentError({ provider: PROVIDER, code: "no_result", message: "opencode exited 0 without producing any assistant text" })
@@ -310,11 +324,11 @@ function extractionPrompt(spec: AgentSpec, working: TurnOutcome): string {
 function toStreamError(value: Record<string, unknown>): AgentError {
   const err = isObject(value.error) ? value.error : undefined
   const data = err && isObject(err.data) ? err.data : undefined
-  const name = strOf(err?.name) ?? strOf(value.name)
+  const name = strOf(err?.type) ?? strOf(err?.name) ?? strOf(value.name)
   const message = strOf(data?.message) ?? strOf(err?.message) ?? strOf(value.message) ?? "opencode reported an error"
   return new AgentError({
     provider: PROVIDER,
-    code: name === "ProviderAuthError" ? "provider_auth" : "provider_error",
+    code: name === "ProviderAuthError" || name === "provider.auth" ? "provider_auth" : "provider_error",
     message: name ? `${name}: ${message}` : message,
     retryable: false,
   })

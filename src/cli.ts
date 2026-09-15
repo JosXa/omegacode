@@ -547,16 +547,13 @@ async function cmdDoctor(): Promise<void> {
   const { mkdtempSync } = await import("node:fs")
   const { tmpdir } = await import("node:os")
   const { versionAtLeast } = await import("./worker/subprocess-jsonl.js")
-  const { OPENCODE_MIN_VERSION } = await import("./worker/opencode.js")
+  const { opencodeMajor, resolveOpencodeCli } = await import("./worker/opencode-cli.js")
   const { PI_MIN_VERSION } = await import("./worker/pi.js")
 
-  const check = (bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string } = {}): string => {
+  const check = (bin: string, args: string[], opts: { env?: NodeJS.ProcessEnv; cwd?: string; full?: boolean } = {}): string => {
     try {
-      return (
-        execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: opts.env, cwd: opts.cwd, timeout: 10_000 })
-          .trim()
-          .split("\n")[0] ?? "ok"
-      )
+      const output = execFileSync(bin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: opts.env, cwd: opts.cwd, timeout: 10_000 }).trim()
+      return opts.full ? output : output.split("\n")[0] ?? "ok"
     } catch {
       return "NOT FOUND"
     }
@@ -573,6 +570,20 @@ async function cmdDoctor(): Promise<void> {
   const codexBin = process.env.CODEX_BIN ?? "codex"
   const opencodeBin = process.env.OPENCODE_BIN ?? "opencode"
   const piBin = process.env.PI_BIN ?? "pi"
+  const opencodeVersion = check(opencodeBin, ["--version"], { full: true })
+  let opencodeStatus = opencodeVersion
+  if (opencodeVersion !== "NOT FOUND") {
+    try {
+      const major = opencodeMajor(opencodeVersion)
+      const cli = resolveOpencodeCli(major, check(opencodeBin, ["run", "--help"], { full: true }))
+      opencodeStatus = `${opencodeVersion} (V${major}, ${cli.approvalFlag})`
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      opencodeStatus = message.startsWith(`OpenCode ${opencodeVersion} — `)
+        ? message.slice("OpenCode ".length)
+        : `${opencodeVersion} — NOT READY: ${message}`
+    }
+  }
 
   // pi probes run isolated (scratch agent dir, neutral cwd): old binaries wrote lock files and a
   // repo-local .pi even on --version, and 0.79.1 is not confirmed clean.
@@ -588,7 +599,7 @@ async function cmdDoctor(): Promise<void> {
   console.log(`  fake worker  : ok`)
   console.log(`  codex        : ${check(codexBin, ["--version"])}`)
   console.log(`  claude-code  : ${check("claude", ["--version"])}`)
-  console.log(`  opencode     : ${withMin(check(opencodeBin, ["--version"]), OPENCODE_MIN_VERSION, "upgrade the opencode CLI")}`)
+  console.log(`  opencode     : ${opencodeStatus}`)
   console.log(`  pi           : ${withMin(piOut, PI_MIN_VERSION, "npm i -g @earendil-works/pi-coding-agent")}`)
   console.log(`  data dir     : ${dataRoot()}`)
 }

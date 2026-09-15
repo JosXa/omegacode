@@ -24,7 +24,9 @@ interface.
 > `src/worker/subprocess-jsonl.ts`). Both are **full-access-only**: neither CLI can enforce a confined
 > sandbox, so `read-only`/`workspace-write` are rejected pre-spawn and calls require an explicit
 > `sandbox: "danger-full-access"`. Both reject `maxTurns`; opencode maps `effort` onto `--variant`
-> while pi maps it onto `--thinking`. `instructions` maps to pi's `--append-system-prompt` and to a delimited prompt
+> for V1 or a `#variant` model suffix for V2, while pi maps it onto `--thinking`. OpenCode V2
+> uses a private server per turn; session reuse persists through its configured data directory.
+> `instructions` maps to pi's `--append-system-prompt` and to a delimited prompt
 > preamble on opencode. Structured output uses a silent extraction turn plus the central validation
 > path. Bin overrides: `OPENCODE_BIN` / `PI_BIN`. Outdated binaries are refused (`provider_outdated`).
 > The "two providers" framing below is historical.
