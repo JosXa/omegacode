@@ -248,6 +248,7 @@ export function captureStdout(o: {
   cwd?: string
   env?: NodeJS.ProcessEnv
   timeoutMs?: number
+  signal?: AbortSignal
   spawnProcess?: SpawnProcess
 }): Promise<string> {
   const ac = new AbortController()
@@ -258,7 +259,7 @@ export function captureStdout(o: {
     args: o.args,
     cwd: o.cwd,
     env: o.env,
-    signal: ac.signal,
+    signal: o.signal ?? ac.signal,
     // Version output is plain text, but tolerate JSON-shaped lines too.
     onValue: (v) => {
       out += (typeof v === "string" ? v : JSON.stringify(v)) + "\n"

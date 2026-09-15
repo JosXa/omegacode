@@ -18,11 +18,18 @@ the filename does not determine whether it is V1 or V2.
 | Structured output | Second turn using `--session` | Second turn using `--session` |
 | Tool call identifier | `callID` | `id` |
 | Authentication errors | `ProviderAuthError` | `provider.auth` |
+| Usage | Streamed step totals | Persisted current-turn message totals |
 
 Both versions receive prompts on stdin and retain the existing full-access-only
 sandbox restriction. V2's `--auto` approves prompts that are not explicitly denied;
 it does not bypass a configured deny rule. Credentials and configuration are inherited
 from the environment selected by the caller.
+
+V2 may finish its JSON stream before the final usage event arrives. The worker reads
+persisted usage through the session API and counts only message IDs emitted by the
+current turn. This includes final responses without double-counting the working turn
+when extracting structured output. A failure to read usage is reported without
+automatically replaying completed agent work.
 
 Before concurrent V2 turns start, the worker runs one `api --standalone get /api/health`
 probe to initialize the configured database. This avoids concurrent schema bootstrap

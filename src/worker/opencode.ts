@@ -194,6 +194,7 @@ export class OpencodeWorker implements Worker {
     let sessionID: string | undefined
     let streamError: AgentError | undefined
     let diagnostics = ""
+    const messageIDs = new Set<string>()
     const forward = (e: WorkerProgress): void => {
       if (forwardProgress) ctx.onProgress(e)
     }
@@ -214,6 +215,7 @@ export class OpencodeWorker implements Worker {
         if (!isObject(value)) return
         if (sessionID === undefined && typeof value.sessionID === "string") sessionID = value.sessionID
         const part = isObject(value.part) ? value.part : undefined
+        if (typeof part?.messageID === "string") messageIDs.add(part.messageID)
         switch (value.type) {
           case "text": {
             const t = strOf(part?.text) ?? strOf(value.text)
@@ -297,6 +299,41 @@ export class OpencodeWorker implements Worker {
     }
     if (text.length === 0) {
       throw new AgentError({ provider: PROVIDER, code: "no_result", message: "opencode exited 0 without producing any assistant text" })
+    }
+    if (args.includes("--standalone") && sessionID && messageIDs.size) {
+      // V2 run can exit after final text before emitting its last step_finish.
+      // Read persisted usage for only this turn's message IDs, so extraction does
+      // not count the earlier working turn again and budgets include final text.
+      const raw = await captureStdout({
+        provider: PROVIDER, bin: this.bin,
+        args: ["api", "--standalone", "get", `/api/session/${encodeURIComponent(sessionID)}/context`],
+        cwd: spec.cwd, env: this.env(spec.cwd), spawnProcess: this.spawnProcess,
+        timeoutMs: 30_000, signal: ctx.signal,
+      }).catch((error: unknown) => {
+        if (ctx.signal.aborted) throw new AgentInterrupted()
+        // Retrying the entire agent could repeat work it already completed.
+        throw new AgentError({
+          provider: PROVIDER, code: "usage_unavailable", retryable: false, usage,
+          message: `OpenCode completed session ${sessionID}, but usage could not be read. Inspect that session before rerunning: ${error instanceof Error ? error.message : String(error)}`,
+        })
+      })
+      const context = JSON.parse(raw) as { data?: Array<Record<string, unknown>> }
+      let recorded = false
+      const persisted = emptyUsage()
+      for (const message of context.data ?? []) {
+        if (message.type !== "assistant" || typeof message.id !== "string" || !messageIDs.has(message.id) || !isObject(message.tokens)) continue
+        const tokens = message.tokens
+        const cache = isObject(tokens.cache) ? tokens.cache : undefined
+        persisted.inputTokens += (numOf(tokens.input) ?? 0) + (numOf(cache?.read) ?? 0) + (numOf(cache?.write) ?? 0)
+        persisted.outputTokens += (numOf(tokens.output) ?? 0) + (numOf(tokens.reasoning) ?? 0)
+        persisted.costUsd += numOf(message.cost) ?? 0
+        recorded = true
+      }
+      if (!recorded) throw new AgentError({
+        provider: PROVIDER, code: "usage_unavailable", usage,
+        message: `OpenCode completed session ${sessionID}, but its current-turn usage is missing. Inspect that session before rerunning.`,
+      })
+      usage = persisted
     }
     return { text, usage, sessionID }
   }

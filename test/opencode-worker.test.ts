@@ -71,7 +71,7 @@ const v1Help = "--format --model --session --thinking --variant --dangerously-sk
 const v2Help = "--format --model --session --thinking --standalone --auto"
 const versionV2: Script = (p) => { p.stdout.emit("data", "opencode v2.0.3\n"); p.end(0) }
 
-function harness(scripts: Script[], help = v1Help): { worker: OpencodeWorker; spawned: SpawnCall[]; helpCalls: SpawnCall[]; bootCalls: SpawnCall[] } {
+function harness(scripts: Script[], help = v1Help, history: unknown[] = []): { worker: OpencodeWorker; spawned: SpawnCall[]; helpCalls: SpawnCall[]; bootCalls: SpawnCall[] } {
   const spawned: SpawnCall[] = []
   const helpCalls: SpawnCall[] = []
   const bootCalls: SpawnCall[] = []
@@ -86,7 +86,7 @@ function harness(scripts: Script[], help = v1Help): { worker: OpencodeWorker; sp
     }
     if (args[0] === "api") {
       bootCalls.push(call)
-      queueMicrotask(() => { proc.pushLine({ version: "2.0.3" }); proc.end(0) })
+      queueMicrotask(() => { proc.pushLine(args.at(-1)?.endsWith("/context") ? { data: history } : { version: "2.0.3" }); proc.end(0) })
       return proc as any
     }
     spawned.push(call)
@@ -508,4 +508,30 @@ test("V2 startup failures on plain stdout retain diagnostics", async () => {
     p.end(1)
   }], v2Help)
   await assert.rejects(h.worker.runAgent(spec(), ctx()), /private server could not start/)
+})
+
+test("V2 recovers final usage from the current turn without double-counting earlier messages", async () => {
+  const h = harness([versionV2, (p) => {
+    p.pushLine({ type: "text", sessionID: "ses_usage", part: { messageID: "msg_current", text: "done" } })
+    p.end(0)
+  }], v2Help, [
+    { type: "assistant", id: "msg_earlier", tokens: { input: 999, output: 999 }, cost: 9 },
+    { type: "assistant", id: "msg_current", tokens: { input: 10, output: 5, reasoning: 2, cache: { read: 3, write: 1 } }, cost: 0.01 },
+  ])
+  const result = await h.worker.runAgent(spec(), ctx())
+  assert.deepEqual(result.usage, { inputTokens: 14, outputTokens: 7, costUsd: 0.01 })
+})
+
+test("missing V2 usage does not invite automatic replay of completed work", async () => {
+  const h = harness([versionV2, (p) => {
+    p.pushLine({ type: "text", sessionID: "ses_usage", part: { messageID: "msg_current", text: "done" } })
+    p.end(0)
+  }], v2Help)
+  await assert.rejects(h.worker.runAgent(spec(), ctx()), (error: unknown) => {
+    assert.ok(error instanceof AgentError)
+    assert.equal(error.code, "usage_unavailable")
+    assert.equal(error.retryable, false)
+    assert.match(error.message, /completed session ses_usage/)
+    return true
+  })
 })
