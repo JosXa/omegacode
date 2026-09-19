@@ -169,7 +169,7 @@ export class OpencodeWorker implements Worker {
       // Complete one no-model startup before releasing concurrent calls on this worker.
       await captureStdout({
         provider: PROVIDER, bin: this.bin,
-        args: ["api", "--standalone", "get", "/api/health"],
+        args: ["api", "--standalone", "get", "/openapi.json"],
         env: this.env(), spawnProcess: this.spawnProcess, timeoutMs: 30_000,
       })
     }

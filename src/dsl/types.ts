@@ -113,6 +113,8 @@ export interface WorkflowBudget {
 
 /** The injected globals available inside a workflow file. */
 export interface WorkflowGlobals {
+  /** Cancel a pending agent with this explicit key in this run; leaves the workflow running. */
+  cancelAgent: (key: string) => boolean
   agent: <T = string>(prompt: string, opts?: AgentOpts) => Promise<T>
   parallel: <T>(thunks: Array<() => Promise<T>>) => Promise<T[]>
   pipeline: (items: unknown[], ...stages: PipelineStage[]) => Promise<unknown[]>

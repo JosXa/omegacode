@@ -49,6 +49,11 @@ declare global {
    *  validated object when opts.schema is set. */
   function agent<T = string>(prompt: string, opts?: OmegacodeAgentOpts): Promise<T>
 
+  /** Cancel a pending agent by its explicit opts.key in this run. Returns false if absent,
+   *  completed, or already cancelled. Its promise rejects; catch it to complete normally.
+   *  Queued calls cannot start after cancellation, but settle when their slot becomes available. */
+  function cancelAgent(key: string): boolean
+
   /** Run thunks concurrently (under the cap) and await all. Wrap each call: () => agent(...). */
   function parallel<T>(thunks: Array<() => Promise<T>>): Promise<T[]>
 

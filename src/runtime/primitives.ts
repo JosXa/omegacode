@@ -140,6 +140,7 @@ export class Runtime {
   // In-flight agent() promises so the run loop can await settlement and a fire-and-forget agent()
   // (launched without `await`) can't turn into an unhandledRejection crash after "completed".
   private readonly inFlight = new Set<Promise<unknown>>()
+  private readonly cancellableAgents = new Map<string, AbortController>()
   totalUsage = emptyUsage()
 
   constructor(private readonly o: RuntimeOpts) {
@@ -169,6 +170,7 @@ export class Runtime {
     })
     return {
       agent: this.agent.bind(this) as WorkflowGlobals["agent"],
+      cancelAgent: this.cancelAgent.bind(this),
       parallel: this.parallel.bind(this),
       pipeline: this.pipeline.bind(this),
       phase: this.phase.bind(this),
@@ -253,11 +255,23 @@ export class Runtime {
   private agent<T = string>(prompt: string, opts?: AgentOpts): Promise<T> {
     // Track every agent() promise so the run loop can await settlement (an agent() launched without
     // `await` would otherwise reject after the body "completed" → unhandledRejection crash).
-    const p = this.agentImpl<T>(prompt, opts)
+    const controller = new AbortController()
+    const p = this.agentImpl<T>(prompt, opts, controller)
     this.inFlight.add(p)
-    const done = () => this.inFlight.delete(p)
+    const done = () => {
+      this.inFlight.delete(p)
+      if (opts?.key && this.cancellableAgents.get(opts.key) === controller) this.cancellableAgents.delete(opts.key)
+    }
     p.then(done, done)
     return p
+  }
+
+  private cancelAgent(key: string): boolean {
+    if (typeof key !== "string") throw new TypeError("cancelAgent expects an explicit agent key")
+    const controller = this.cancellableAgents.get(key)
+    if (!controller || controller.signal.aborted) return false
+    controller.abort()
+    return true
   }
 
   /** Wait for every in-flight agent() to settle. Rejections are already surfaced via events/journal. */
@@ -267,7 +281,7 @@ export class Runtime {
     }
   }
 
-  private async agentImpl<T = string>(prompt: string, opts?: AgentOpts): Promise<T> {
+  private async agentImpl<T = string>(prompt: string, opts: AgentOpts | undefined, controller: AbortController): Promise<T> {
     // Synchronous prefix: chain the key off THIS branch's lineage + local index (concurrency-
     // invariant), then assign the display index (journal-stable, see below).
     const ctx = this.ctx()
@@ -335,8 +349,12 @@ export class Runtime {
       promptPreview: preview(spec.prompt),
     })
 
+    // Cancellation affects this call and its retries, without aborting the workflow sandbox.
+    // Register before queueing so budget expiry also prevents queued calls from starting.
+    if (opts?.key) this.cancellableAgents.set(opts.key, controller)
+    const signal = AbortSignal.any([this.o.signal, controller.signal])
     return (await this.sem.run(async () => {
-      if (this.o.signal.aborted) throw new AgentInterrupted()
+      if (signal.aborted) throw new AgentInterrupted()
       // Budget is re-checked INSIDE the slot: queued agents all passed the pre-admission check at
       // usage≈0, so without this they would overrun the ceiling on a fan-out.
       const budgetTotal = this.o.defaults.budget
@@ -365,7 +383,7 @@ export class Runtime {
         }
         const worker = this.o.factory.get(runSpec.provider)
         const workerCtx = {
-          signal: this.o.signal,
+          signal,
           onProgress: (e: WorkerProgress) => {
             switch (e.kind) {
               case "text":
@@ -389,8 +407,9 @@ export class Runtime {
         }
         // Wrap the worker call in withRetry so a retryable AgentError (429/overload) backs off
         // instead of killing the agent and usually the whole run.
-        let result = await withRetry(() => worker.runAgent(runSpec, workerCtx), this.o.signal)
+        let result = await withRetry(() => worker.runAgent(runSpec, workerCtx), signal)
         attemptUsage = result.usage
+        if (signal.aborted) throw new AgentInterrupted()
         let value: unknown
         try {
           value = this.finalizeResult(spec, result)
@@ -402,8 +421,9 @@ export class Runtime {
               ...runSpec,
               instructions: `${runSpec.instructions ?? ""}\n\nYour previous response did not match the required JSON schema (${err.message}). Respond again with ONLY a JSON value that exactly matches the schema.`.trim(),
             }
-            result = await withRetry(() => worker.runAgent(corrective, workerCtx), this.o.signal)
+            result = await withRetry(() => worker.runAgent(corrective, workerCtx), signal)
             attemptUsage = addUsage(attemptUsage, result.usage)
+            if (signal.aborted) throw new AgentInterrupted()
             value = this.finalizeResult(spec, result)
           } else {
             throw err

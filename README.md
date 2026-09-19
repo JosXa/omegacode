@@ -83,6 +83,24 @@ diversity. Provider and model are **both-or-neither** at every site (per-call, m
 CLI flags): a lone `provider:` or `model:` is rejected, so a model meant for one provider can
 never silently ride another provider's call.
 
+### Cancel pending work
+
+`cancelAgent(key)` cancels the pending call with that explicit `agent(..., { key })` in the
+current run. It returns `false` for an absent, completed, or already cancelled call. Cancellation
+rejects the agent promise and stops provider retries; catch that rejection to return completed
+evidence normally. Other calls and the workflow remain running. Cancelled queued calls cannot
+start, but their promises settle when a concurrency slot becomes available.
+
+```js
+const pending = agent("Research another offer", { key: "offer-2" })
+const timer = setTimeout(() => cancelAgent("offer-2"), 30_000)
+try {
+  return await pending
+} finally {
+  clearTimeout(timer)
+}
+```
+
 ## CLI
 
 ```

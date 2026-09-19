@@ -443,7 +443,7 @@ test("V2 uses a private server, auto approvals, model variants and native tool I
   const c = ctx()
   await h.worker.runAgent(spec({ model: "openrouter/foo/bar#low", effort: "high" }), c)
   assert.deepEqual(h.spawned[1]!.args, ["run", "--standalone", "--format", "json", "--thinking", "--model", "openrouter/foo/bar#high", "--auto"])
-  assert.deepEqual(h.bootCalls.map((call) => call.args), [["api", "--standalone", "get", "/api/health"]])
+  assert.deepEqual(h.bootCalls.map((call) => call.args), [["api", "--standalone", "get", "/openapi.json"]])
   const tools = c.events.filter((event) => event.kind === "tool" || event.kind === "tool-result")
   assert.equal(tools.length, 2)
   assert.ok(tools.every((event) => event.id === "call_v2"))

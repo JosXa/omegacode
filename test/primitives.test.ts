@@ -129,6 +129,66 @@ async function runBody(b: Built, body: string): Promise<unknown> {
 
 // ---- tests -----------------------------------------------------------------------------------
 
+test("cancelAgent stops only its keyed worker and permits normal sandbox completion", async () => {
+  const b = build({ hooks: { run: async (spec, ctx) => {
+    if (spec.prompt === "pending") return new Promise((_, reject) => ctx.signal.addEventListener("abort", () => reject(new AgentInterrupted()), { once: true }))
+    return { text: spec.prompt, status: "completed", usage: emptyUsage() }
+  } } })
+  try {
+    const out = await runBody(b, `
+      const completed = await agent("completed evidence", {key:"completed"});
+      const pending = agent("pending", {key:"pending"}).catch(() => "cancelled");
+      await new Promise(resolve => setTimeout(resolve, 10));
+      if (!cancelAgent("pending") || cancelAgent("pending") || cancelAgent("absent")) throw Error("bad cancellation state");
+      const other = await agent("unaffected", {key:"other"});
+      return [completed, await pending, other];
+    `)
+    assert.deepEqual(Array.from(out as string[]), ["completed evidence", "cancelled", "unaffected"])
+    assert.equal(b.signal.aborted, false)
+    assert.equal(b.runtime.globals().cancelAgent("completed"), false)
+    assert.equal(b.runtime.globals().cancelAgent("pending"), false)
+  } finally { b.cleanup() }
+})
+
+test("cancelAgent prevents queued starts and duplicate-key failure cannot remove the original controller", async () => {
+  const b = build({ defaults: { concurrency: 1 }, hooks: { run: async (spec, ctx) => {
+    if (spec.prompt === "active") return new Promise((_, reject) => ctx.signal.addEventListener("abort", () => reject(new AgentInterrupted()), { once: true }))
+    return { text: spec.prompt, status: "completed", usage: emptyUsage() }
+  } } })
+  try {
+    const g = b.runtime.globals()
+    const active = g.agent("active", { key: "active" })
+    const activeRejected = assert.rejects(active, AgentInterrupted)
+    const queued = g.agent("must not start", { key: "queued" })
+    const queuedRejected = assert.rejects(queued, AgentInterrupted)
+    await assert.rejects(g.agent("duplicate", { key: "active" }), /duplicate explicit agent key/)
+    assert.equal(g.cancelAgent("queued"), true)
+    assert.equal(g.cancelAgent("active"), true)
+    await Promise.all([activeRejected, queuedRejected])
+    assert.equal(await g.agent("healthy", { key: "healthy" }), "healthy")
+    assert.deepEqual(b.worker.calls.map((call) => call.prompt), ["active", "healthy"])
+  } finally { b.cleanup() }
+})
+
+test("cancelAgent prevents provider and schema retries while genuine errors still reject", async () => {
+  let cancel: () => void = () => {}
+  const b = build({ hooks: { run: async (spec) => {
+    if (spec.prompt !== "genuine") cancel()
+    if (spec.prompt === "schema") return { text: "invalid", structured: {}, status: "completed", usage: { ...emptyUsage(), outputTokens: 7 } }
+    throw new AgentError({ provider: "codex", code: "provider_error", message: "real provider failure", retryable: spec.prompt !== "genuine" })
+  } } })
+  try {
+    const g = b.runtime.globals()
+    for (const key of ["retry", "schema"]) {
+      cancel = () => { g.cancelAgent(key) }
+      await assert.rejects(g.agent(key, { key, schema: { type: "string" } }), AgentInterrupted)
+    }
+    assert.equal(b.runtime.totalUsage.outputTokens, 7)
+    await assert.rejects(g.agent("genuine", { key: "genuine" }), /real provider failure/)
+    assert.deepEqual(b.worker.calls.map((call) => call.prompt), ["retry", "schema", "genuine"])
+  } finally { b.cleanup() }
+})
+
 test("happy path: a single agent returns its text and journals a completed result", async () => {
   const b = build()
   try {
