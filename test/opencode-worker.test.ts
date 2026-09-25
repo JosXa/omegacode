@@ -85,6 +85,7 @@ function harness(scripts: Script[], help = v1Help, history: unknown[] = []): { w
       return proc as any
     }
     if (args[0] === "api") {
+      assert.ok(args.at(-1) === "/api/info" || args.at(-1)?.endsWith("/context"), `unexpected API endpoint: ${args.at(-1)}`)
       bootCalls.push(call)
       queueMicrotask(() => { proc.pushLine(args.at(-1)?.endsWith("/context") ? { data: history } : { version: "2.0.3" }); proc.end(0) })
       return proc as any
@@ -443,7 +444,7 @@ test("V2 uses a private server, auto approvals, model variants and native tool I
   const c = ctx()
   await h.worker.runAgent(spec({ model: "openrouter/foo/bar#low", effort: "high" }), c)
   assert.deepEqual(h.spawned[1]!.args, ["run", "--standalone", "--format", "json", "--thinking", "--model", "openrouter/foo/bar#high", "--auto"])
-  assert.deepEqual(h.bootCalls.map((call) => call.args), [["api", "--standalone", "get", "/openapi.json"]])
+  assert.deepEqual(h.bootCalls.map((call) => call.args), [["api", "--standalone", "get", "/api/info"]])
   const tools = c.events.filter((event) => event.kind === "tool" || event.kind === "tool-result")
   assert.equal(tools.length, 2)
   assert.ok(tools.every((event) => event.id === "call_v2"))

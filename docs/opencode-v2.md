@@ -31,7 +31,7 @@ current turn. This includes final responses without double-counting the working 
 when extracting structured output. A failure to read usage is reported without
 automatically replaying completed agent work.
 
-Before concurrent V2 turns start, the worker runs one `api --standalone get /api/health`
+Before concurrent V2 turns start, the worker runs one `api --standalone get /api/info`
 probe to initialize the configured database. This avoids concurrent schema bootstrap
 within one workflow. Separate Omegacode processes sharing a brand-new data directory
 should initialize OpenCode once before starting together.
