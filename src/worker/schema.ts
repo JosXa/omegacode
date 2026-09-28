@@ -191,7 +191,13 @@ function allowsNull(schema: JSONSchema | undefined): boolean {
 /** Best-effort: parse a model's text output as JSON (handles ```json fences). */
 export function parseJsonLoose(text: string): unknown {
   const trimmed = text.trim()
-  const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(trimmed)
-  const candidate = fence ? fence[1]! : trimmed
-  return JSON.parse(candidate)
+  try {
+    return JSON.parse(trimmed)
+  } catch (err) {
+    // Bare JSON may carry fenced code inside string values, so fences are only a fallback, and the
+    // greedy match keeps such inner fences inside the candidate.
+    const fence = /```(?:json)?\s*([\s\S]*)```/.exec(trimmed)
+    if (!fence) throw err
+    return JSON.parse(fence[1]!)
+  }
 }

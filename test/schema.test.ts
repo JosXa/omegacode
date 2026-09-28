@@ -237,6 +237,12 @@ test("parseJsonLoose handles bare JSON and fenced JSON", () => {
   assert.deepEqual(parseJsonLoose('  \n {"a": "b"}  '), { a: "b" })
 })
 
+test("parseJsonLoose keeps fenced code inside JSON string values", () => {
+  const value = { description: "Source:\n```csharp\nthrow x;\n```\nFix it." }
+  assert.deepEqual(parseJsonLoose(JSON.stringify(value)), value)
+  assert.deepEqual(parseJsonLoose("```json\n" + JSON.stringify(value) + "\n```"), value)
+})
+
 test("parseJsonLoose throws on non-JSON", () => {
   assert.throws(() => parseJsonLoose("not json at all"))
 })
