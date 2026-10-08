@@ -134,6 +134,36 @@ const happyRun: Script = (p) => {
   p.end(0)
 }
 
+for (const code of [0, 1]) test(`V2 accepts persisted recovery after transport failure and exit ${code}`, async () => {
+  const recovered = { id: "msg_recovered", type: "assistant", finish: "stop", time: { completed: 20 }, tokens: { input: 11, output: 7 }, cost: 0.02 }
+  const h = harness([versionV2, (p) => {
+    p.pushLine({ type: "error", timestamp: 10, sessionID: "ses_recovery", error: { type: "provider.transport", message: "WebSocket closed with code 1011" } })
+    p.pushLine({ type: "text", sessionID: "ses_recovery", part: { messageID: recovered.id, text: "Recovered result" } })
+    p.end(code)
+  }], v2Help, [recovered])
+  const result = await h.worker.runAgent(spec(), ctx())
+  assert.equal(result.text, "Recovered result")
+  assert.equal(result.usage.inputTokens, 11)
+  assert.equal(result.usage.outputTokens, 7)
+  assert.equal(h.spawned.length, 2, "completed work must never be replayed")
+})
+
+for (const scenario of ["old", "foreign", "incomplete", "failed", "later-failure", "auth", "earlier-auth", "signal"]) {
+  test(`V2 does not accept ${scenario} output as recovered completion`, async () => {
+    const recovered = { id: scenario === "foreign" ? "msg_other" : "msg_recovered", type: "assistant", finish: "stop", time: { completed: scenario === "old" ? 5 : 20 }, tokens: { input: 11, output: 7 },
+      ...(scenario === "failed" ? { error: { type: "provider.transport" } } : {}),
+      ...(scenario === "incomplete" ? { finish: "tool-calls" } : {}),
+    }
+    const h = harness([versionV2, (p) => {
+      if (scenario === "earlier-auth") p.pushLine({ type: "error", timestamp: 5, error: { type: "provider.auth", message: "failed authentication" } })
+      p.pushLine({ type: "error", timestamp: 10, sessionID: "ses_recovery", error: { type: scenario === "auth" ? "provider.auth" : "provider.transport", message: "failed" } })
+      p.pushLine({ type: "text", sessionID: "ses_recovery", part: { messageID: "msg_recovered", text: "Partial result" } })
+      p.end(scenario === "signal" ? null : 1, scenario === "signal" ? "SIGTERM" : null)
+    }], v2Help, [recovered, ...(scenario === "later-failure" ? [{ id: "msg_later", type: "assistant", finish: "error", error: { type: "provider.transport" } }] : [])])
+    await assert.rejects(h.worker.runAgent(spec(), ctx()), (error: unknown) => error instanceof AgentError && error.code === (scenario === "auth" || scenario === "earlier-auth" ? "provider_auth" : "provider_error"))
+  })
+}
+
 // ---------------------------------------------------------------------------
 
 test("happy path: argv shape, stdin prompt, event mapping, usage normalization", async () => {

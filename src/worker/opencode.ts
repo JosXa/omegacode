@@ -193,6 +193,8 @@ export class OpencodeWorker implements Worker {
     let usage = emptyUsage()
     let sessionID: string | undefined
     let streamError: AgentError | undefined
+    let fatalStreamError: AgentError | undefined
+    let transportErrorAt: number | undefined
     let diagnostics = ""
     const messageIDs = new Set<string>()
     const forward = (e: WorkerProgress): void => {
@@ -268,9 +270,12 @@ export class OpencodeWorker implements Worker {
             return
           }
           case "error": {
-            // Terminal regardless of exit code: in attach mode opencode can exit 0 AFTER an error
-            // event, so the exit code alone must never decide success.
-            if (!streamError) streamError = toStreamError(value)
+            // V2 emits failed steps before its automatic continuation finishes.
+            // Only persisted completion of this turn can supersede a transport failure.
+            streamError = toStreamError(value)
+            if (!isObject(value.error) || value.error.type !== "provider.transport") fatalStreamError = streamError
+            transportErrorAt = isObject(value.error) && value.error.type === "provider.transport"
+              ? numOf(value.timestamp) : undefined
             return
           }
           default:
@@ -280,9 +285,12 @@ export class OpencodeWorker implements Worker {
       },
     })
 
-    if (streamError) throw streamError
     if (ctx.signal.aborted) throw new AgentInterrupted()
-    if (exit.code !== 0) {
+    if (fatalStreamError) throw fatalStreamError
+    const canCheckRecovery = streamError && transportErrorAt !== undefined && args.includes("--standalone")
+      && sessionID && messageIDs.size > 0 && !exit.signal && (exit.code === 0 || exit.code === 1)
+    if (streamError && !canCheckRecovery) throw streamError
+    if (exit.code !== 0 && !canCheckRecovery) {
       // Concurrent one-shot runs can race on opencode's local database ("database is locked",
       // observed live with two parallel agents) — transient contention, so let withRetry back off
       // instead of failing the agent on the first collision.
@@ -298,6 +306,7 @@ export class OpencodeWorker implements Worker {
       throw exitError(PROVIDER, this.bin, failure)
     }
     if (text.length === 0) {
+      if (streamError) throw streamError
       throw new AgentError({ provider: PROVIDER, code: "no_result", message: "opencode exited 0 without producing any assistant text" })
     }
     if (args.includes("--standalone") && sessionID && messageIDs.size) {
@@ -311,6 +320,7 @@ export class OpencodeWorker implements Worker {
         timeoutMs: 30_000, signal: ctx.signal,
       }).catch((error: unknown) => {
         if (ctx.signal.aborted) throw new AgentInterrupted()
+        if (streamError) throw streamError
         // Retrying the entire agent could repeat work it already completed.
         throw new AgentError({
           provider: PROVIDER, code: "usage_unavailable", retryable: false, usage,
@@ -318,6 +328,12 @@ export class OpencodeWorker implements Worker {
         })
       })
       const context = JSON.parse(raw) as { data?: Array<Record<string, unknown>> }
+      if (streamError) {
+        const last = context.data?.filter((message) => message.type === "assistant").at(-1)
+        const completed = isObject(last?.time) ? numOf(last.time.completed) : undefined
+        if (!last || typeof last.id !== "string" || !messageIDs.has(last.id) || last.error
+          || last.finish !== "stop" || completed === undefined || completed <= transportErrorAt!) throw streamError
+      }
       let recorded = false
       const persisted = emptyUsage()
       for (const message of context.data ?? []) {
